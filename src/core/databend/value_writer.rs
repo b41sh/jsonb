@@ -95,6 +95,17 @@ enum Target {
     Member(usize),
 }
 
+/// How [`ValueWriter::object_from_sorted_keys`] handles repeated object keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DuplicateKeys {
+    /// Return [`Error::ObjectDuplicateKey`] instead of writing the object.
+    #[default]
+    Reject,
+    /// Write only the value of the last occurrence of each key.
+    KeepLast,
+}
+
 /// Pre-encoded header, JEntries and key bytes of an object with fixed keys.
 #[derive(Debug, Clone)]
 pub struct ObjectTemplate {
@@ -362,6 +373,50 @@ impl ValueWriter<'_> {
             write(&mut object)?;
             if object.value_slot != object.slots_end {
                 return Err(Error::InvalidObject);
+            }
+            Ok(())
+        })
+    }
+
+    /// Writes an object from keys in nondecreasing byte order.
+    ///
+    /// `write` receives the original index in `keys` of each retained key, in
+    /// key order. With [`DuplicateKeys::KeepLast`], earlier occurrences are
+    /// neither written nor validated: their callbacks are never called. The
+    /// input slice is not changed and no intermediate object is allocated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidObject`] for out-of-order keys or
+    /// [`Error::ObjectDuplicateKey`] for repeated keys in [`DuplicateKeys::Reject`]
+    /// mode. Propagates errors writing retained values, and rejects writes to
+    /// a filled writer and objects exceeding the length or depth limit.
+    #[inline]
+    pub fn object_from_sorted_keys(
+        &mut self,
+        keys: &[&str],
+        duplicates: DuplicateKeys,
+        mut write: impl FnMut(usize, &mut ValueWriter<'_>) -> Result<()>,
+    ) -> Result<()> {
+        self.container(|out, depth| {
+            let mut len = usize::from(!keys.is_empty());
+            for pair in keys.windows(2) {
+                match pair[0].cmp(pair[1]) {
+                    Ordering::Less => len += 1,
+                    Ordering::Equal if duplicates == DuplicateKeys::KeepLast => (),
+                    Ordering::Equal => return Err(Error::ObjectDuplicateKey),
+                    Ordering::Greater => return Err(Error::InvalidObject),
+                }
+            }
+            let groups = || keys.chunk_by(|left, right| left == right);
+            let mut object = ObjectWriter::begin(out, len, depth)?;
+            for group in groups() {
+                object.key(group[0])?;
+            }
+            let mut end = 0;
+            for group in groups() {
+                end += group.len();
+                object.value(|child| write(end - 1, child))?;
             }
             Ok(())
         })

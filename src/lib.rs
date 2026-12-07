@@ -83,6 +83,8 @@ mod value;
 #[cfg(feature = "databend")]
 pub use core::value_writer::write_jsonb_to;
 #[cfg(feature = "databend")]
+pub use core::value_writer::DuplicateKeys;
+#[cfg(feature = "databend")]
 pub use core::value_writer::ObjectTemplate;
 #[cfg(feature = "databend")]
 pub use core::value_writer::ObjectWriter;

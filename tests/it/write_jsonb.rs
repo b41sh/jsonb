@@ -18,6 +18,7 @@ use jsonb::Date;
 use jsonb::Decimal128;
 use jsonb::Decimal256;
 use jsonb::Decimal64;
+use jsonb::DuplicateKeys;
 use jsonb::Error;
 use jsonb::ExtensionValue;
 use jsonb::Interval;
@@ -180,6 +181,77 @@ fn nested_and_templated_bytes_match_value_encoder() {
     assert_matches_value(&Value::Object(Default::default()), |w| {
         w.object(0, |_| Ok(()))
     });
+}
+
+#[test]
+fn sorted_object_rejects_duplicate_keys_by_default() {
+    let mut out = b"prefix".to_vec();
+    let err = write_jsonb_to(&mut out, |w| {
+        w.object_from_sorted_keys(&["a", "z", "z"], DuplicateKeys::default(), |_, _| {
+            panic!("duplicate keys must be detected before writing any values")
+        })
+    });
+    assert_eq!(err, Err(Error::ObjectDuplicateKey));
+    assert_eq!(out, b"prefix");
+
+    let expected = jsonb::parse_value(br#"{"a":false,"b":true}"#).unwrap();
+    assert_matches_value(&expected, |w| {
+        w.object_from_sorted_keys(&["a", "b"], DuplicateKeys::Reject, |i, child| {
+            child.boolean(i == 1)
+        })
+    });
+}
+
+#[test]
+fn sorted_object_keeps_only_the_last_value_for_each_key() {
+    let keys = ["", "", "a", "a", "a", "é", "字", "字"];
+    let expected = jsonb::parse_value(r#"[{"":1,"a":4,"é":5,"字":7}]"#.as_bytes()).unwrap();
+    let mut visited = Vec::new();
+    assert_matches_value(&expected, |w| {
+        w.array(1, |_, item| {
+            item.object_from_sorted_keys(&keys, DuplicateKeys::KeepLast, |i, child| {
+                visited.push(i);
+                child.uint64(i as u64)
+            })
+        })
+    });
+    assert_eq!(visited, [1, 4, 5, 7]);
+
+    assert_matches_value(&Value::Object(Default::default()), |w| {
+        w.object_from_sorted_keys(&[], DuplicateKeys::KeepLast, |_, _| {
+            unreachable!("empty object has no values")
+        })
+    });
+}
+
+#[test]
+fn sorted_object_rolls_back_on_unsorted_keys_or_a_bad_retained_value() {
+    let mut out = b"prefix".to_vec();
+    for mode in [DuplicateKeys::Reject, DuplicateKeys::KeepLast] {
+        let err = write_jsonb_to(&mut out, |w| {
+            w.object_from_sorted_keys(&["b", "a"], mode, |_, _| {
+                panic!("unsorted keys must be detected before writing any values")
+            })
+        });
+        assert_eq!(err, Err(Error::InvalidObject));
+        assert_eq!(out, b"prefix");
+    }
+
+    let truncated_bytes = [0x80, 0, 0, 1];
+    let mut visited = Vec::new();
+    let err = write_jsonb_to(&mut out, |w| {
+        w.object_from_sorted_keys(&["a", "b", "b"], DuplicateKeys::KeepLast, |i, child| {
+            visited.push(i);
+            if i == 0 {
+                child.string("this value was already written")
+            } else {
+                child.raw(RawJsonb::new(&truncated_bytes))
+            }
+        })
+    });
+    assert_eq!(err, Err(Error::InvalidEOF));
+    assert_eq!(visited, [0, 2]);
+    assert_eq!(out, b"prefix");
 }
 
 #[test]
