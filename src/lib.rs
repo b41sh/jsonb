@@ -81,8 +81,6 @@ mod util;
 mod value;
 
 #[cfg(feature = "databend")]
-pub use constants::enter_container;
-#[cfg(feature = "databend")]
 pub use core::value_writer::write_jsonb_to;
 #[cfg(feature = "databend")]
 pub use core::value_writer::ObjectTemplate;

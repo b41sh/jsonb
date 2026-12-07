@@ -53,7 +53,7 @@ pub(crate) const MAX_JSON_PATH_EXTRA_COPY_BYTES: usize = 32 * 1024 * 1024;
 /// Returns [`crate::Error::RecursionLimitExceeded`] if the new depth would
 /// exceed the limit of 512 containers.
 #[inline]
-pub fn enter_container(depth: usize) -> crate::error::Result<usize> {
+pub(crate) fn enter_container(depth: usize) -> crate::error::Result<usize> {
     if depth >= MAX_NESTING_DEPTH {
         Err(crate::Error::RecursionLimitExceeded)
     } else {

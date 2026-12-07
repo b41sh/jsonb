@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use jsonb::enter_container;
 use jsonb::i256;
 use jsonb::write_jsonb_to;
 use jsonb::Date;
@@ -437,28 +436,8 @@ fn generated_and_raw_containers_share_a_depth_budget() {
 }
 
 #[test]
-fn raw_depth_only_check_counts_arrays_and_objects() {
-    assert_eq!(enter_container(511), Ok(512));
-    assert_eq!(enter_container(512), Err(Error::RecursionLimitExceeded));
-    assert_eq!(
-        enter_container(usize::MAX),
-        Err(Error::RecursionLimitExceeded)
-    );
-    // A scalar is allowed inside 512 containers; empty arrays and objects are not.
-    assert_eq!(
-        RawJsonb::new(JSONB_NULL).check_nesting_depth_at(512),
-        Ok(())
-    );
-    for text in [b"[]", b"{}"] {
-        let empty = jsonb::parse_owned_jsonb(text).unwrap();
-        assert_eq!(empty.as_raw().check_nesting_depth_at(511), Ok(()));
-        assert_eq!(
-            empty.as_raw().check_nesting_depth_at(512),
-            Err(Error::RecursionLimitExceeded)
-        );
-    }
-
-    let mut raw = jsonb::parse_owned_jsonb(b"{}").unwrap();
+fn raw_write_counts_arrays_and_objects_but_not_scalars() {
+    let mut raw = OwnedJsonb::build_object([("leaf", RawJsonb::new(JSONB_NULL))]).unwrap();
     for i in 1..512 {
         raw = if i % 2 == 0 {
             OwnedJsonb::build_object([("abc", raw.as_raw())]).unwrap()
@@ -466,29 +445,15 @@ fn raw_depth_only_check_counts_arrays_and_objects() {
             OwnedJsonb::build_array([RawJsonb::new(JSONB_NULL), raw.as_raw()]).unwrap()
         };
     }
-    assert_eq!(raw.as_raw().check_nesting_depth_at(0), Ok(()));
-    assert_eq!(
-        raw.as_raw().check_nesting_depth_at(1),
-        Err(Error::RecursionLimitExceeded)
-    );
-}
-
-#[test]
-fn raw_depth_only_check_does_not_validate_discarded_payloads() {
-    let truncated_entry = [0x80, 0, 0, 1];
-    let truncated_payload = [0x80, 0, 0, 1, 0x10, 0, 0, 1];
-    let mut out = b"prefix".to_vec();
-    for bytes in [&[][..], &truncated_entry, &truncated_payload] {
-        let raw = RawJsonb::new(bytes);
-        assert_eq!(raw.check_nesting_depth_at(511), Ok(()));
-        assert!(write_jsonb_to(&mut out, |w| w.raw(raw)).is_err());
-        assert_eq!(out, b"prefix");
-    }
-    // A readable container header counts even if its entry table is missing.
-    assert_eq!(
-        RawJsonb::new(&truncated_entry).check_nesting_depth_at(512),
-        Err(Error::RecursionLimitExceeded)
-    );
+    let mut out = Vec::new();
+    write_jsonb_to(&mut out, |w| w.raw(raw.as_raw())).unwrap();
+    assert_eq!(out, raw.as_ref());
+    let template = ObjectTemplate::try_new(["value"].into_iter()).unwrap();
+    let err = write_jsonb_to(&mut out, |w| {
+        w.object_with_template(&template, |_, child| child.raw(raw.as_raw()))
+    });
+    assert_eq!(err, Err(Error::RecursionLimitExceeded));
+    assert_eq!(out, raw.as_ref());
 }
 
 #[test]

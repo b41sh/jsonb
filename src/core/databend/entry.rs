@@ -40,59 +40,6 @@ use crate::extension::ExtensionValue;
 use crate::number::Number;
 use crate::RawJsonb;
 
-impl RawJsonb<'_> {
-    /// Checks the nesting depth of this value within `depth` enclosing containers.
-    ///
-    /// This is not structural validation. It stops walking a container when
-    /// its header, entry table or a payload cannot be read, and does not
-    /// validate scalar contents. Use [`crate::ValueWriter::raw`] to check the
-    /// structure as well when writing a value.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::RecursionLimitExceeded`] if a visited array or object
-    /// would exceed the nesting limit. Even an empty container uses a level.
-    pub fn check_nesting_depth_at(&self, depth: usize) -> Result<()> {
-        let Ok(header) = self.read_u32(0) else {
-            return Ok(());
-        };
-        let len = (header & CONTAINER_HEADER_LEN_MASK) as usize;
-        let key_count = match header & CONTAINER_HEADER_TYPE_MASK {
-            ARRAY_CONTAINER_TAG => 0,
-            OBJECT_CONTAINER_TAG => len,
-            _ => return Ok(()),
-        };
-        let next_depth = enter_container(depth)?;
-        // Check depth as soon as the container is recognized, even if its
-        // entry table is truncated. Unlike read_header, do not reject it.
-        let val_start = 4 + 4 * key_count;
-        let Some(mut offset) = val_start.checked_add(4 * len) else {
-            return Ok(());
-        };
-        if offset > self.len() {
-            return Ok(());
-        }
-        for index in (4..offset).step_by(4) {
-            // Only the type and payload length are needed to reach children;
-            // do not use decode_jentry, which also validates scalar entries.
-            let Ok(entry) = self.read_u32(index) else {
-                return Ok(());
-            };
-            let Some(end) = offset.checked_add((entry & JENTRY_OFF_LEN_MASK) as usize) else {
-                return Ok(());
-            };
-            let Some(payload) = self.data.get(offset..end) else {
-                return Ok(());
-            };
-            if index >= val_start && entry & JENTRY_TYPE_MASK == CONTAINER_TAG {
-                RawJsonb::new(payload).check_nesting_depth_at(next_depth)?;
-            }
-            offset = end;
-        }
-        Ok(())
-    }
-}
-
 /// One encoded value: its `JEntry` type code and its payload bytes, borrowed
 /// from JSONB data and not decoded. A container entry's payload is the whole
 /// nested array or object.
