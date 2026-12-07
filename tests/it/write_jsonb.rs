@@ -18,7 +18,7 @@ use jsonb::Date;
 use jsonb::Decimal128;
 use jsonb::Decimal256;
 use jsonb::Decimal64;
-use jsonb::DuplicateKeys;
+use jsonb::DuplicateKeyPolicy;
 use jsonb::Error;
 use jsonb::ExtensionValue;
 use jsonb::Interval;
@@ -155,8 +155,9 @@ fn scalar_bytes_match_value_encoder() {
 
 #[test]
 fn nested_and_templated_bytes_match_value_encoder() {
-    let template = ObjectTemplate::try_new(["", "é"].into_iter()).unwrap();
-    let empty = ObjectTemplate::try_new(std::iter::empty()).unwrap();
+    let template =
+        ObjectTemplate::try_new(["", "é"].into_iter(), DuplicateKeyPolicy::Reject).unwrap();
+    let empty = ObjectTemplate::try_new(std::iter::empty(), DuplicateKeyPolicy::KeepLast).unwrap();
     for (text, number) in [("-128", Number::Int64(-128)), ("300", Number::UInt64(300))] {
         let text = format!(r#"{{"":[{text},[],{{}}],"é":{{"a":"字","b":true}}}}"#);
         let expected = jsonb::parse_value(text.as_bytes()).unwrap();
@@ -187,7 +188,7 @@ fn nested_and_templated_bytes_match_value_encoder() {
 fn sorted_object_rejects_duplicate_keys_by_default() {
     let mut out = b"prefix".to_vec();
     let err = write_jsonb_to(&mut out, |w| {
-        w.object_from_sorted_keys(&["a", "z", "z"], DuplicateKeys::default(), |_, _| {
+        w.object_from_sorted_keys(&["a", "z", "z"], DuplicateKeyPolicy::default(), |_, _| {
             panic!("duplicate keys must be detected before writing any values")
         })
     });
@@ -196,7 +197,7 @@ fn sorted_object_rejects_duplicate_keys_by_default() {
 
     let expected = jsonb::parse_value(br#"{"a":false,"b":true}"#).unwrap();
     assert_matches_value(&expected, |w| {
-        w.object_from_sorted_keys(&["a", "b"], DuplicateKeys::Reject, |i, child| {
+        w.object_from_sorted_keys(&["a", "b"], DuplicateKeyPolicy::Reject, |i, child| {
             child.boolean(i == 1)
         })
     });
@@ -209,7 +210,7 @@ fn sorted_object_keeps_only_the_last_value_for_each_key() {
     let mut visited = Vec::new();
     assert_matches_value(&expected, |w| {
         w.array(1, |_, item| {
-            item.object_from_sorted_keys(&keys, DuplicateKeys::KeepLast, |i, child| {
+            item.object_from_sorted_keys(&keys, DuplicateKeyPolicy::KeepLast, |i, child| {
                 visited.push(i);
                 child.uint64(i as u64)
             })
@@ -218,16 +219,49 @@ fn sorted_object_keeps_only_the_last_value_for_each_key() {
     assert_eq!(visited, [1, 4, 5, 7]);
 
     assert_matches_value(&Value::Object(Default::default()), |w| {
-        w.object_from_sorted_keys(&[], DuplicateKeys::KeepLast, |_, _| {
+        w.object_from_sorted_keys(&[], DuplicateKeyPolicy::KeepLast, |_, _| {
             unreachable!("empty object has no values")
         })
     });
 }
 
 #[test]
+fn template_keep_last_matches_sorted_object_and_can_be_reused() {
+    let keys = ["", "", "a", "a", "a", "é", "字", "字"];
+    let template = ObjectTemplate::try_new(keys.into_iter(), DuplicateKeyPolicy::KeepLast).unwrap();
+    for base in [0, 100] {
+        let mut expected = Vec::new();
+        write_jsonb_to(&mut expected, |w| {
+            w.object_from_sorted_keys(&keys, DuplicateKeyPolicy::KeepLast, |i, child| {
+                child.uint64(base + i as u64)
+            })
+        })
+        .unwrap();
+        let mut out = Vec::new();
+        let mut visited = Vec::new();
+        write_jsonb_to(&mut out, |w| {
+            w.object_with_template(&template, |i, child| {
+                visited.push(i);
+                child.uint64(base + i as u64)
+            })
+        })
+        .unwrap();
+        assert_eq!(visited, [1, 4, 5, 7]);
+        assert_eq!(out, expected);
+    }
+    assert!(matches!(
+        ObjectTemplate::try_new(
+            ["a", "a", "c", "b"].into_iter(),
+            DuplicateKeyPolicy::KeepLast
+        ),
+        Err(Error::InvalidObject)
+    ));
+}
+
+#[test]
 fn sorted_object_rolls_back_on_unsorted_keys_or_a_bad_retained_value() {
     let mut out = b"prefix".to_vec();
-    for mode in [DuplicateKeys::Reject, DuplicateKeys::KeepLast] {
+    for mode in [DuplicateKeyPolicy::Reject, DuplicateKeyPolicy::KeepLast] {
         let err = write_jsonb_to(&mut out, |w| {
             w.object_from_sorted_keys(&["b", "a"], mode, |_, _| {
                 panic!("unsorted keys must be detected before writing any values")
@@ -240,14 +274,18 @@ fn sorted_object_rolls_back_on_unsorted_keys_or_a_bad_retained_value() {
     let truncated_bytes = [0x80, 0, 0, 1];
     let mut visited = Vec::new();
     let err = write_jsonb_to(&mut out, |w| {
-        w.object_from_sorted_keys(&["a", "b", "b"], DuplicateKeys::KeepLast, |i, child| {
-            visited.push(i);
-            if i == 0 {
-                child.string("this value was already written")
-            } else {
-                child.raw(RawJsonb::new(&truncated_bytes))
-            }
-        })
+        w.object_from_sorted_keys(
+            &["a", "b", "b"],
+            DuplicateKeyPolicy::KeepLast,
+            |i, child| {
+                visited.push(i);
+                if i == 0 {
+                    child.string("this value was already written")
+                } else {
+                    child.raw(RawJsonb::new(&truncated_bytes))
+                }
+            },
+        )
     });
     assert_eq!(err, Err(Error::InvalidEOF));
     assert_eq!(visited, [0, 2]);
@@ -274,7 +312,7 @@ fn raw_members_match_existing_builders() {
     assert_eq!(out, OwnedJsonb::build_array(values).unwrap().as_ref());
 
     let keys = ["a", "b", "c"];
-    let template = ObjectTemplate::try_new(keys.into_iter()).unwrap();
+    let template = ObjectTemplate::try_new(keys.into_iter(), DuplicateKeyPolicy::Reject).unwrap();
     out.clear();
     write_jsonb_to(&mut out, |w| {
         w.object_with_template(&template, |i, child| child.raw(values[i]))
@@ -293,7 +331,8 @@ fn rollback_preserves_preceding_rows_and_allows_appending() {
     let mut out = Vec::new();
     write_jsonb_to(&mut out, |w| w.string("first row")).unwrap();
     let prefix = out.clone();
-    let template = ObjectTemplate::try_new(["a", "b"].into_iter()).unwrap();
+    let template =
+        ObjectTemplate::try_new(["a", "b"].into_iter(), DuplicateKeyPolicy::Reject).unwrap();
     let err = write_jsonb_to(&mut out, |w| {
         w.object_with_template(&template, |i, w| {
             if i == 0 {
@@ -351,11 +390,11 @@ fn rejected_member_can_be_retried_even_after_writing() {
 fn incomplete_objects_keys_and_invalid_decimals_roll_back() {
     let mut out = b"prefix".to_vec();
     assert!(matches!(
-        ObjectTemplate::try_new(["a", "a"].into_iter()),
+        ObjectTemplate::try_new(["a", "a"].into_iter(), DuplicateKeyPolicy::Reject),
         Err(Error::ObjectDuplicateKey)
     ));
     assert!(matches!(
-        ObjectTemplate::try_new(["b", "a"].into_iter()),
+        ObjectTemplate::try_new(["b", "a"].into_iter(), DuplicateKeyPolicy::Reject),
         Err(Error::InvalidObject)
     ));
     let err = write_jsonb_to(&mut out, |w| {
@@ -520,7 +559,8 @@ fn raw_write_counts_arrays_and_objects_but_not_scalars() {
     let mut out = Vec::new();
     write_jsonb_to(&mut out, |w| w.raw(raw.as_raw())).unwrap();
     assert_eq!(out, raw.as_ref());
-    let template = ObjectTemplate::try_new(["value"].into_iter()).unwrap();
+    let template =
+        ObjectTemplate::try_new(["value"].into_iter(), DuplicateKeyPolicy::Reject).unwrap();
     let err = write_jsonb_to(&mut out, |w| {
         w.object_with_template(&template, |_, child| child.raw(raw.as_raw()))
     });

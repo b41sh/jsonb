@@ -129,7 +129,8 @@ fn json_path_comparisons_do_not_copy_literals() {
 #[cfg(feature = "databend")]
 fn streaming_writer_needs_no_intermediate_allocations() {
     let raw = parse_owned_jsonb(br#"[{"id":7},"nested"]"#).unwrap();
-    let template = ObjectTemplate::try_new(["id", "members"].into_iter()).unwrap();
+    let template =
+        ObjectTemplate::try_new(["id", "members"].into_iter(), DuplicateKeyPolicy::Reject).unwrap();
     let mut out = Vec::with_capacity(128 * 1000);
     let total = total_allocation(|| {
         for id in 0..1000 {

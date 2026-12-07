@@ -95,10 +95,11 @@ enum Target {
     Member(usize),
 }
 
-/// How [`ValueWriter::object_from_sorted_keys`] handles repeated object keys.
+/// How [`ObjectTemplate::try_new`] and [`ValueWriter::object_from_sorted_keys`]
+/// handle repeated object keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum DuplicateKeys {
+pub enum DuplicateKeyPolicy {
     /// Return [`Error::ObjectDuplicateKey`] instead of writing the object.
     #[default]
     Reject,
@@ -112,23 +113,68 @@ pub struct ObjectTemplate {
     prefix: Vec<u8>,
     value_slots: usize,
     len: usize,
+    source_indices: Option<Box<[usize]>>,
 }
 
 impl ObjectTemplate {
-    /// Prepares a template from keys in strictly increasing byte order.
+    /// Prepares a template from keys in nondecreasing byte order.
+    ///
+    /// With [`DuplicateKeyPolicy::KeepLast`], the template retains the last index of
+    /// each key, so writing with it never visits earlier occurrences.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ObjectDuplicateKey`] for adjacent duplicate keys,
-    /// [`Error::InvalidObject`] for keys out of order or an incorrect iterator
-    /// length, or [`Error::ValueTooLarge`] if a key or the count exceeds its
-    /// JSONB length field.
-    pub fn try_new<'key>(keys: impl ExactSizeIterator<Item = &'key str>) -> Result<Self> {
+    /// Returns [`Error::ObjectDuplicateKey`] for repeated keys in
+    /// [`DuplicateKeyPolicy::Reject`] mode, [`Error::InvalidObject`] for keys out of
+    /// order or an incorrect iterator length, or [`Error::ValueTooLarge`] if a
+    /// key or the retained count exceeds its JSONB length field.
+    pub fn try_new<'key>(
+        mut keys: impl ExactSizeIterator<Item = &'key str>,
+        duplicate_key_policy: DuplicateKeyPolicy,
+    ) -> Result<Self> {
+        let input_len = keys.len();
+        let mut retained: Vec<(usize, &str)> = Vec::new();
+        if duplicate_key_policy == DuplicateKeyPolicy::KeepLast {
+            let mut seen = 0;
+            for (i, key) in keys.by_ref().enumerate() {
+                if i >= input_len {
+                    return Err(Error::InvalidObject);
+                }
+                seen += 1;
+                if let Some((prev_i, prev_key)) = retained.last_mut() {
+                    match (*prev_key).cmp(key) {
+                        Ordering::Less => (),
+                        Ordering::Equal => {
+                            *prev_i = i;
+                            continue;
+                        }
+                        Ordering::Greater => return Err(Error::InvalidObject),
+                    }
+                }
+                retained.push((i, key));
+            }
+            if seen != input_len {
+                return Err(Error::InvalidObject);
+            }
+        }
+
         let mut prefix = Vec::new();
-        let len = keys.len();
+        let len = match duplicate_key_policy {
+            DuplicateKeyPolicy::Reject => input_len,
+            DuplicateKeyPolicy::KeepLast => retained.len(),
+        };
         let mut object = ObjectWriter::begin(&mut prefix, len, 0)?;
-        for key in keys {
-            object.key(key)?;
+        match duplicate_key_policy {
+            DuplicateKeyPolicy::Reject => {
+                for key in keys {
+                    object.key(key)?;
+                }
+            }
+            DuplicateKeyPolicy::KeepLast => {
+                for &(_, key) in &retained {
+                    object.key(key)?;
+                }
+            }
         }
         if object.key_slot != object.first_value_slot {
             return Err(Error::InvalidObject);
@@ -138,6 +184,8 @@ impl ObjectTemplate {
             prefix,
             value_slots,
             len,
+            source_indices: (len != input_len)
+                .then(|| retained.into_iter().map(|(i, _)| i).collect()),
         })
     }
 }
@@ -381,21 +429,22 @@ impl ValueWriter<'_> {
     /// Writes an object from keys in nondecreasing byte order.
     ///
     /// `write` receives the original index in `keys` of each retained key, in
-    /// key order. With [`DuplicateKeys::KeepLast`], earlier occurrences are
+    /// key order. With [`DuplicateKeyPolicy::KeepLast`], earlier occurrences are
     /// neither written nor validated: their callbacks are never called. The
     /// input slice is not changed and no intermediate object is allocated.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InvalidObject`] for out-of-order keys or
-    /// [`Error::ObjectDuplicateKey`] for repeated keys in [`DuplicateKeys::Reject`]
-    /// mode. Propagates errors writing retained values, and rejects writes to
-    /// a filled writer and objects exceeding the length or depth limit.
+    /// [`Error::ObjectDuplicateKey`] for repeated keys in
+    /// [`DuplicateKeyPolicy::Reject`] mode. Propagates callback errors and
+    /// rejects writes to a filled writer or objects exceeding the length or
+    /// depth limit.
     #[inline]
     pub fn object_from_sorted_keys(
         &mut self,
         keys: &[&str],
-        duplicates: DuplicateKeys,
+        duplicate_key_policy: DuplicateKeyPolicy,
         mut write: impl FnMut(usize, &mut ValueWriter<'_>) -> Result<()>,
     ) -> Result<()> {
         self.container(|out, depth| {
@@ -403,7 +452,7 @@ impl ValueWriter<'_> {
             for pair in keys.windows(2) {
                 match pair[0].cmp(pair[1]) {
                     Ordering::Less => len += 1,
-                    Ordering::Equal if duplicates == DuplicateKeys::KeepLast => (),
+                    Ordering::Equal if duplicate_key_policy == DuplicateKeyPolicy::KeepLast => (),
                     Ordering::Equal => return Err(Error::ObjectDuplicateKey),
                     Ordering::Greater => return Err(Error::InvalidObject),
                 }
@@ -424,6 +473,9 @@ impl ValueWriter<'_> {
 
     /// Writes an object with precomputed keys, calling `write` in key order.
     ///
+    /// Each callback receives the retained key's index in the original input to
+    /// [`ObjectTemplate::try_new`]. Discarded values are not written or validated.
+    ///
     /// # Errors
     ///
     /// Propagates callback errors and rejects missing values, writes to an
@@ -438,8 +490,12 @@ impl ValueWriter<'_> {
             let slots = out.len() + template.value_slots;
             out.extend_from_slice(&template.prefix);
             for i in 0..template.len {
+                let source = template
+                    .source_indices
+                    .as_ref()
+                    .map_or(i, |indices| indices[i]);
                 write_one(out, Target::Member(slots + 4 * i), depth, |child| {
-                    write(i, child)
+                    write(source, child)
                 })?;
             }
             Ok(())
