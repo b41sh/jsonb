@@ -81,6 +81,8 @@ mod util;
 mod value;
 
 #[cfg(feature = "databend")]
+pub use constants::enter_container;
+#[cfg(feature = "databend")]
 pub use core::value_writer::write_jsonb_to;
 #[cfg(feature = "databend")]
 pub use core::value_writer::ObjectTemplate;
@@ -88,7 +90,11 @@ pub use core::value_writer::ObjectTemplate;
 pub use core::value_writer::ObjectWriter;
 #[cfg(feature = "databend")]
 pub use core::value_writer::ValueWriter;
+#[cfg(feature = "databend")]
+pub use core::value_writer::JSONB_NULL;
 pub use error::Error;
+/// The signed 256-bit integer used by [`Decimal256`].
+pub use ethnum::i256;
 pub use extension::*;
 #[allow(unused_imports)]
 pub use from::*;

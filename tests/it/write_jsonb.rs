@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ethnum::i256;
+use jsonb::enter_container;
+use jsonb::i256;
 use jsonb::write_jsonb_to;
 use jsonb::Date;
 use jsonb::Decimal128;
@@ -30,6 +31,7 @@ use jsonb::TimestampNtz;
 use jsonb::TimestampTz;
 use jsonb::Value;
 use jsonb::ValueWriter;
+use jsonb::JSONB_NULL;
 
 fn assert_matches_value(
     expected: &Value<'_>,
@@ -47,6 +49,7 @@ fn assert_matches_value(
 #[test]
 fn scalar_bytes_match_value_encoder() {
     assert_matches_value(&Value::Null, |w| w.null());
+    assert_eq!(JSONB_NULL, Value::Null.to_vec().unwrap());
     for b in [true, false] {
         assert_matches_value(&Value::Bool(b), |w| w.boolean(b));
     }
@@ -94,18 +97,29 @@ fn scalar_bytes_match_value_encoder() {
         .chain(floats.into_iter().map(Number::Float64))
         .chain(decimals)
     {
+        assert_matches_value(&Value::Number(n.clone()), |w| match &n {
+            Number::Int64(v) => w.int64(*v),
+            Number::UInt64(v) => w.uint64(*v),
+            Number::Float64(v) => w.float64(*v),
+            Number::Decimal64(v) => w.decimal64(v.scale, v.value),
+            Number::Decimal128(v) => w.decimal128(v.scale, v.value),
+            Number::Decimal256(v) => w.decimal256(v.scale, v.value),
+        });
         assert_matches_value(&Value::Number(n.clone()), |w| w.number(n));
     }
 
     let bytes: &[u8] = b"\x00\xff";
+    assert_matches_value(&Value::Binary(bytes), |w| w.binary(bytes));
     assert_matches_value(&Value::Binary(bytes), |w| {
         w.extension(ExtensionValue::Binary(bytes))
     });
     let date = Date { value: -10 };
+    assert_matches_value(&Value::Date(date.clone()), |w| w.date(date.value));
     assert_matches_value(&Value::Date(date.clone()), |w| {
         w.extension(ExtensionValue::Date(date))
     });
     let ts = Timestamp { value: 12345 };
+    assert_matches_value(&Value::Timestamp(ts.clone()), |w| w.timestamp(ts.value));
     assert_matches_value(&Value::Timestamp(ts.clone()), |w| {
         w.extension(ExtensionValue::Timestamp(ts))
     });
@@ -114,9 +128,15 @@ fn scalar_bytes_match_value_encoder() {
         offset: 18034,
     };
     assert_matches_value(&Value::TimestampTz(tz.clone()), |w| {
+        w.timestamp_tz(tz.value, tz.offset)
+    });
+    assert_matches_value(&Value::TimestampTz(tz.clone()), |w| {
         w.extension(ExtensionValue::TimestampTz(tz))
     });
     let ntz = TimestampNtz { value: -56789 };
+    assert_matches_value(&Value::TimestampNtz(ntz.clone()), |w| {
+        w.timestamp_ntz(ntz.value)
+    });
     assert_matches_value(&Value::TimestampNtz(ntz.clone()), |w| {
         w.extension(ExtensionValue::TimestampNtz(ntz))
     });
@@ -125,6 +145,9 @@ fn scalar_bytes_match_value_encoder() {
         days: 5,
         micros: -17,
     };
+    assert_matches_value(&Value::Interval(interval.clone()), |w| {
+        w.interval(interval.months, interval.days, interval.micros)
+    });
     assert_matches_value(&Value::Interval(interval.clone()), |w| {
         w.extension(ExtensionValue::Interval(interval))
     });
@@ -291,11 +314,9 @@ fn incomplete_objects_keys_and_invalid_decimals_roll_back() {
     assert_eq!(err, Err(Error::InvalidObject));
     let err = write_jsonb_to(&mut out, |w| w.object(0, |o| o.value(|w| w.null())));
     assert_eq!(err, Err(Error::InvalidObject));
-    let n = Number::Decimal64(Decimal64 {
-        scale: 19,
-        value: 1,
-    });
-    assert!(write_jsonb_to(&mut out, |w| w.number(n)).is_err());
+    assert!(write_jsonb_to(&mut out, |w| w.decimal64(19, 1)).is_err());
+    assert!(write_jsonb_to(&mut out, |w| w.decimal128(39, 1)).is_err());
+    assert!(write_jsonb_to(&mut out, |w| w.decimal256(77, i256::ONE)).is_err());
     assert_eq!(out, b"prefix");
 }
 
@@ -344,9 +365,7 @@ fn jentry_length_limit_does_not_apply_to_the_root_container() {
         Err(Error::ValueTooLarge)
     );
     assert_eq!(
-        write_jsonb_to(&mut out, |w| {
-            w.extension(ExtensionValue::Binary(&text.as_bytes()[..limit - 1]))
-        }),
+        write_jsonb_to(&mut out, |w| w.binary(&text.as_bytes()[..limit - 1])),
         Err(Error::ValueTooLarge)
     );
     assert_eq!(out, b"prefix");
@@ -415,6 +434,61 @@ fn generated_and_raw_containers_share_a_depth_budget() {
     });
     assert_eq!(err, Err(Error::RecursionLimitExceeded));
     assert_eq!(out, expected.as_ref());
+}
+
+#[test]
+fn raw_depth_only_check_counts_arrays_and_objects() {
+    assert_eq!(enter_container(511), Ok(512));
+    assert_eq!(enter_container(512), Err(Error::RecursionLimitExceeded));
+    assert_eq!(
+        enter_container(usize::MAX),
+        Err(Error::RecursionLimitExceeded)
+    );
+    // A scalar is allowed inside 512 containers; empty arrays and objects are not.
+    assert_eq!(
+        RawJsonb::new(JSONB_NULL).check_nesting_depth_at(512),
+        Ok(())
+    );
+    for text in [b"[]", b"{}"] {
+        let empty = jsonb::parse_owned_jsonb(text).unwrap();
+        assert_eq!(empty.as_raw().check_nesting_depth_at(511), Ok(()));
+        assert_eq!(
+            empty.as_raw().check_nesting_depth_at(512),
+            Err(Error::RecursionLimitExceeded)
+        );
+    }
+
+    let mut raw = jsonb::parse_owned_jsonb(b"{}").unwrap();
+    for i in 1..512 {
+        raw = if i % 2 == 0 {
+            OwnedJsonb::build_object([("abc", raw.as_raw())]).unwrap()
+        } else {
+            OwnedJsonb::build_array([RawJsonb::new(JSONB_NULL), raw.as_raw()]).unwrap()
+        };
+    }
+    assert_eq!(raw.as_raw().check_nesting_depth_at(0), Ok(()));
+    assert_eq!(
+        raw.as_raw().check_nesting_depth_at(1),
+        Err(Error::RecursionLimitExceeded)
+    );
+}
+
+#[test]
+fn raw_depth_only_check_does_not_validate_discarded_payloads() {
+    let truncated_entry = [0x80, 0, 0, 1];
+    let truncated_payload = [0x80, 0, 0, 1, 0x10, 0, 0, 1];
+    let mut out = b"prefix".to_vec();
+    for bytes in [&[][..], &truncated_entry, &truncated_payload] {
+        let raw = RawJsonb::new(bytes);
+        assert_eq!(raw.check_nesting_depth_at(511), Ok(()));
+        assert!(write_jsonb_to(&mut out, |w| w.raw(raw)).is_err());
+        assert_eq!(out, b"prefix");
+    }
+    // A readable container header counts even if its entry table is missing.
+    assert_eq!(
+        RawJsonb::new(&truncated_entry).check_nesting_depth_at(512),
+        Err(Error::RecursionLimitExceeded)
+    );
 }
 
 #[test]

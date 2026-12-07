@@ -26,10 +26,23 @@ use super::jentry::encode_container_header;
 use super::jentry::JEntry;
 use crate::constants::enter_container;
 use crate::error::Result;
+use crate::i256;
+use crate::Date;
+use crate::Decimal128;
+use crate::Decimal256;
+use crate::Decimal64;
 use crate::Error;
 use crate::ExtensionValue;
+use crate::Interval;
 use crate::Number;
 use crate::RawJsonb;
+use crate::Timestamp;
+use crate::TimestampNtz;
+use crate::TimestampTz;
+
+/// The complete binary encoding of a top-level JSON null.
+pub const JSONB_NULL: &[u8] =
+    &((SCALAR_CONTAINER_TAG as u64) << 32 | NULL_TAG as u64).to_be_bytes();
 
 /// Appends one JSONB value to `out` without building a [`crate::Value`] tree.
 ///
@@ -126,7 +139,13 @@ impl ValueWriter<'_> {
     /// Returns an error if this writer already contains a value.
     #[inline]
     pub fn null(&mut self) -> Result<()> {
-        self.scalar(|_| Ok(JEntry::make_null_jentry()))
+        self.write(|out, target, _| {
+            match target {
+                Target::Root => out.extend_from_slice(JSONB_NULL),
+                Target::Member(mut slot) => JEntry::make_null_jentry().write_at(out, &mut slot),
+            }
+            Ok(())
+        })
     }
 
     /// Writes a boolean.
@@ -171,6 +190,60 @@ impl ValueWriter<'_> {
         self.scalar(|out| JEntry::make_number_jentry(value.compact_encode(out)?))
     }
 
+    /// Writes a signed integer in its compact JSONB representation.
+    ///
+    /// # Errors
+    /// Returns an error if this writer already contains a value.
+    #[inline]
+    pub fn int64(&mut self, value: i64) -> Result<()> {
+        self.number(Number::Int64(value))
+    }
+
+    /// Writes an unsigned integer in its compact JSONB representation.
+    ///
+    /// # Errors
+    /// Returns an error if this writer already contains a value.
+    #[inline]
+    pub fn uint64(&mut self, value: u64) -> Result<()> {
+        self.number(Number::UInt64(value))
+    }
+
+    /// Writes a double-precision floating-point number, including NaN and infinities.
+    ///
+    /// # Errors
+    /// Returns an error if this writer already contains a value.
+    #[inline]
+    pub fn float64(&mut self, value: f64) -> Result<()> {
+        self.number(Number::Float64(value))
+    }
+
+    /// Writes a 64-bit decimal from its scale and unscaled integer.
+    ///
+    /// # Errors
+    /// Returns an error if already written or if [`Decimal64::new`] would reject the decimal.
+    #[inline]
+    pub fn decimal64(&mut self, scale: u8, value: i64) -> Result<()> {
+        self.number(Number::Decimal64(Decimal64 { scale, value }))
+    }
+
+    /// Writes a 128-bit decimal from its scale and unscaled integer.
+    ///
+    /// # Errors
+    /// Returns an error if already written or if [`Decimal128::new`] would reject the decimal.
+    #[inline]
+    pub fn decimal128(&mut self, scale: u8, value: i128) -> Result<()> {
+        self.number(Number::Decimal128(Decimal128 { scale, value }))
+    }
+
+    /// Writes a 256-bit decimal from its scale and unscaled integer.
+    ///
+    /// # Errors
+    /// Returns an error if already written or if [`Decimal256::new`] would reject the decimal.
+    #[inline]
+    pub fn decimal256(&mut self, scale: u8, value: i256) -> Result<()> {
+        self.number(Number::Decimal256(Decimal256 { scale, value }))
+    }
+
     /// Writes a JSONB extension value such as a binary string or a timestamp.
     ///
     /// # Errors
@@ -185,6 +258,67 @@ impl ValueWriter<'_> {
             }
             JEntry::make_extension_jentry(value.compact_encode(out)?)
         })
+    }
+
+    /// Writes a binary payload, which need not be valid UTF-8.
+    ///
+    /// # Errors
+    /// Returns an error if already written or the tagged payload is too large.
+    #[inline]
+    pub fn binary(&mut self, bytes: &[u8]) -> Result<()> {
+        self.extension(ExtensionValue::Binary(bytes))
+    }
+
+    /// Writes a date as the number of days since the Unix epoch.
+    ///
+    /// # Errors
+    /// Returns an error if this writer already contains a value.
+    #[inline]
+    pub fn date(&mut self, days: i32) -> Result<()> {
+        self.extension(ExtensionValue::Date(Date { value: days }))
+    }
+
+    /// Writes a UTC timestamp as microseconds since the Unix epoch.
+    ///
+    /// # Errors
+    /// Returns an error if this writer already contains a value.
+    #[inline]
+    pub fn timestamp(&mut self, micros: i64) -> Result<()> {
+        self.extension(ExtensionValue::Timestamp(Timestamp { value: micros }))
+    }
+
+    /// Writes a UTC timestamp and its original offset from UTC in seconds.
+    ///
+    /// # Errors
+    /// Returns an error if this writer already contains a value.
+    #[inline]
+    pub fn timestamp_tz(&mut self, micros: i64, offset_seconds: i32) -> Result<()> {
+        self.extension(ExtensionValue::TimestampTz(TimestampTz {
+            value: micros,
+            offset: offset_seconds,
+        }))
+    }
+
+    /// Writes a timezone-free timestamp as microseconds from 1970-01-01 00:00:00.
+    ///
+    /// # Errors
+    /// Returns an error if this writer already contains a value.
+    #[inline]
+    pub fn timestamp_ntz(&mut self, micros: i64) -> Result<()> {
+        self.extension(ExtensionValue::TimestampNtz(TimestampNtz { value: micros }))
+    }
+
+    /// Writes an interval with separate month, day and microsecond components.
+    ///
+    /// # Errors
+    /// Returns an error if this writer already contains a value.
+    #[inline]
+    pub fn interval(&mut self, months: i32, days: i32, micros: i64) -> Result<()> {
+        self.extension(ExtensionValue::Interval(Interval {
+            months,
+            days,
+            micros,
+        }))
     }
 
     /// Writes an array, calling `write` once per element in index order.
