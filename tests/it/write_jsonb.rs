@@ -188,18 +188,22 @@ fn nested_and_templated_bytes_match_value_encoder() {
 fn sorted_object_rejects_duplicate_keys_by_default() {
     let mut out = b"prefix".to_vec();
     let err = write_jsonb_to(&mut out, |w| {
-        w.object_from_sorted_keys(&["a", "z", "z"], DuplicateKeyPolicy::default(), |_, _| {
-            panic!("duplicate keys must be detected before writing any values")
-        })
+        w.object_from_sorted_keys(
+            ["a", "z", "z"].into_iter(),
+            DuplicateKeyPolicy::default(),
+            |_, _| panic!("duplicate keys must be detected before writing any values"),
+        )
     });
     assert_eq!(err, Err(Error::ObjectDuplicateKey));
     assert_eq!(out, b"prefix");
 
     let expected = jsonb::parse_value(br#"{"a":false,"b":true}"#).unwrap();
     assert_matches_value(&expected, |w| {
-        w.object_from_sorted_keys(&["a", "b"], DuplicateKeyPolicy::Reject, |i, child| {
-            child.boolean(i == 1)
-        })
+        w.object_from_sorted_keys(
+            ["a", "b"].into_iter(),
+            DuplicateKeyPolicy::Reject,
+            |i, child| child.boolean(i == 1),
+        )
     });
 }
 
@@ -210,16 +214,20 @@ fn sorted_object_keeps_only_the_last_value_for_each_key() {
     let mut visited = Vec::new();
     assert_matches_value(&expected, |w| {
         w.array(1, |_, item| {
-            item.object_from_sorted_keys(&keys, DuplicateKeyPolicy::KeepLast, |i, child| {
-                visited.push(i);
-                child.uint64(i as u64)
-            })
+            item.object_from_sorted_keys(
+                keys.into_iter(),
+                DuplicateKeyPolicy::KeepLast,
+                |i, child| {
+                    visited.push(i);
+                    child.uint64(i as u64)
+                },
+            )
         })
     });
     assert_eq!(visited, [1, 4, 5, 7]);
 
     assert_matches_value(&Value::Object(Default::default()), |w| {
-        w.object_from_sorted_keys(&[], DuplicateKeyPolicy::KeepLast, |_, _| {
+        w.object_from_sorted_keys(std::iter::empty(), DuplicateKeyPolicy::KeepLast, |_, _| {
             unreachable!("empty object has no values")
         })
     });
@@ -232,9 +240,11 @@ fn template_keep_last_matches_sorted_object_and_can_be_reused() {
     for base in [0, 100] {
         let mut expected = Vec::new();
         write_jsonb_to(&mut expected, |w| {
-            w.object_from_sorted_keys(&keys, DuplicateKeyPolicy::KeepLast, |i, child| {
-                child.uint64(base + i as u64)
-            })
+            w.object_from_sorted_keys(
+                keys.into_iter(),
+                DuplicateKeyPolicy::KeepLast,
+                |i, child| child.uint64(base + i as u64),
+            )
         })
         .unwrap();
         let mut out = Vec::new();
@@ -259,11 +269,44 @@ fn template_keep_last_matches_sorted_object_and_can_be_reused() {
 }
 
 #[test]
+fn sorted_keys_reject_an_incorrect_iterator_length() {
+    /// Yields the keys of `.0` but claims `.1` of them.
+    #[derive(Clone)]
+    struct Claims<I>(I, usize);
+    impl<'a, I: Iterator<Item = &'a str>> Iterator for Claims<I> {
+        type Item = &'a str;
+        fn next(&mut self) -> Option<&'a str> {
+            self.0.next()
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.1, Some(self.1))
+        }
+    }
+    impl<'a, I: Iterator<Item = &'a str>> ExactSizeIterator for Claims<I> {}
+
+    for claimed in [1, 3] {
+        let keys = Claims(["a", "b"].into_iter(), claimed);
+        for policy in [DuplicateKeyPolicy::Reject, DuplicateKeyPolicy::KeepLast] {
+            assert!(matches!(
+                ObjectTemplate::try_new(keys.clone(), policy),
+                Err(Error::InvalidObject)
+            ));
+            let mut out = b"prefix".to_vec();
+            let err = write_jsonb_to(&mut out, |w| {
+                w.object_from_sorted_keys(keys.clone(), policy, |_, child| child.null())
+            });
+            assert_eq!(err, Err(Error::InvalidObject));
+            assert_eq!(out, b"prefix");
+        }
+    }
+}
+
+#[test]
 fn sorted_object_rolls_back_on_unsorted_keys_or_a_bad_retained_value() {
     let mut out = b"prefix".to_vec();
     for mode in [DuplicateKeyPolicy::Reject, DuplicateKeyPolicy::KeepLast] {
         let err = write_jsonb_to(&mut out, |w| {
-            w.object_from_sorted_keys(&["b", "a"], mode, |_, _| {
+            w.object_from_sorted_keys(["b", "a"].into_iter(), mode, |_, _| {
                 panic!("unsorted keys must be detected before writing any values")
             })
         });
@@ -275,7 +318,7 @@ fn sorted_object_rolls_back_on_unsorted_keys_or_a_bad_retained_value() {
     let mut visited = Vec::new();
     let err = write_jsonb_to(&mut out, |w| {
         w.object_from_sorted_keys(
-            &["a", "b", "b"],
+            ["a", "b", "b"].into_iter(),
             DuplicateKeyPolicy::KeepLast,
             |i, child| {
                 visited.push(i);
@@ -356,7 +399,7 @@ fn rollback_preserves_preceding_rows_and_allows_appending() {
         w.boolean(true)?;
         w.null()
     });
-    assert_eq!(err, Err(Error::InvalidJsonb));
+    assert_eq!(err, Err(Error::InvalidWriterUsage));
     assert_eq!(out, prefix);
     write_jsonb_to(&mut out, |w| w.boolean(false)).unwrap();
     assert_eq!(&out[..prefix.len()], prefix);
@@ -367,11 +410,61 @@ fn rollback_preserves_preceding_rows_and_allows_appending() {
 }
 
 #[test]
+fn writer_misuse_is_reported_separately_from_invalid_data() {
+    type Write<'a> = &'a dyn Fn(&mut ValueWriter<'_>) -> Result<(), Error>;
+    let template = ObjectTemplate::try_new(["a"].into_iter(), DuplicateKeyPolicy::Reject).unwrap();
+    let mut out = b"prefix".to_vec();
+    let writes_nothing: [Write; 4] = [
+        &|_| Ok(()),
+        &|w| w.array(1, |_, _| Ok(())),
+        &|w| {
+            w.object(1, |object| {
+                object.key("a")?;
+                object.value(|_| Ok(()))
+            })
+        },
+        &|w| w.object_with_template(&template, |_, _| Ok(())),
+    ];
+    for write in writes_nothing {
+        assert_eq!(
+            write_jsonb_to(&mut out, write),
+            Err(Error::InvalidWriterUsage)
+        );
+        assert_eq!(out, b"prefix");
+    }
+
+    let writes_twice: [Write; 2] = [
+        &|w| {
+            w.null()?;
+            w.string("again")
+        },
+        &|w| {
+            w.array(1, |_, item| {
+                item.int64(1)?;
+                item.raw(RawJsonb::new(JSONB_NULL))
+            })
+        },
+    ];
+    for write in writes_twice {
+        assert_eq!(
+            write_jsonb_to(&mut out, write),
+            Err(Error::InvalidWriterUsage)
+        );
+        assert_eq!(out, b"prefix");
+    }
+
+    // An unknown container header is still a data error.
+    let err = write_jsonb_to(&mut out, |w| w.raw(RawJsonb::new(&[0xE0, 0, 0, 0])));
+    assert_eq!(err, Err(Error::InvalidJsonb));
+    assert_eq!(out, b"prefix");
+}
+
+#[test]
 fn rejected_member_can_be_retried_even_after_writing() {
     let expected = jsonb::parse_value(br#"{"a":"right","b":null}"#).unwrap();
     assert_matches_value(&expected, |w| {
         let bad = w.array(1, |_, _| Ok(()));
-        assert_eq!(bad, Err(Error::InvalidJsonb));
+        assert_eq!(bad, Err(Error::InvalidWriterUsage));
         w.object(2, |object| {
             object.key("a")?;
             object.key("b")?;

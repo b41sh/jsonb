@@ -131,7 +131,7 @@ fn streaming_writer_needs_no_intermediate_allocations() {
     let raw = parse_owned_jsonb(br#"[{"id":7},"nested"]"#).unwrap();
     let template =
         ObjectTemplate::try_new(["id", "members"].into_iter(), DuplicateKeyPolicy::Reject).unwrap();
-    let mut out = Vec::with_capacity(128 * 1000);
+    let mut out = Vec::with_capacity(192 * 1000);
     let total = total_allocation(|| {
         for id in 0..1000 {
             write_jsonb_to(&mut out, |row| {
@@ -139,7 +139,14 @@ fn streaming_writer_needs_no_intermediate_allocations() {
                     if i == 0 {
                         field.number(Number::UInt64(id))
                     } else {
-                        field.array(1, |_, member| member.raw(raw.as_raw()))
+                        field.array(2, |j, member| match j {
+                            0 => member.raw(raw.as_raw()),
+                            _ => member.object_from_sorted_keys(
+                                ["a", "a", "b"].into_iter(),
+                                DuplicateKeyPolicy::KeepLast,
+                                |k, value| value.uint64(k as u64),
+                            ),
+                        })
                     }
                 })
             })

@@ -18,6 +18,7 @@
 //! writer (`src/query/expression/src/types/jsonb_writer.rs`, commit `8be2fad46e`).
 
 use std::cmp::Ordering;
+use std::iter;
 
 use super::constants::*;
 use super::entry::Entries;
@@ -66,9 +67,9 @@ pub const JSONB_NULL: &[u8] =
 ///
 /// # Errors
 ///
-/// Propagates errors from `write`. Returns [`Error::InvalidJsonb`] if the
-/// callback finishes without writing a value. Each writer accepts only one
-/// successful write.
+/// Propagates errors from `write`. Returns [`Error::InvalidWriterUsage`] if
+/// the callback finishes without writing a value. Each writer accepts only
+/// one successful write.
 #[inline]
 pub fn write_jsonb_to(
     out: &mut Vec<u8>,
@@ -80,7 +81,8 @@ pub fn write_jsonb_to(
 /// A writer for a single root value or container member.
 ///
 /// A failed method call leaves the writer ready to retry; after a successful
-/// call, further writes to the same writer return [`Error::InvalidJsonb`].
+/// call, further writes to the same writer return [`Error::InvalidWriterUsage`].
+/// A member callback that writes no value fails with the same error.
 #[derive(Debug)]
 pub struct ValueWriter<'out> {
     out: &'out mut Vec<u8>,
@@ -129,64 +131,95 @@ impl ObjectTemplate {
     /// order or an incorrect iterator length, or [`Error::ValueTooLarge`] if a
     /// key or the retained count exceeds its JSONB length field.
     pub fn try_new<'key>(
-        mut keys: impl ExactSizeIterator<Item = &'key str>,
+        keys: impl ExactSizeIterator<Item = &'key str> + Clone,
         duplicate_key_policy: DuplicateKeyPolicy,
     ) -> Result<Self> {
-        let input_len = keys.len();
-        let mut retained: Vec<(usize, &str)> = Vec::new();
-        if duplicate_key_policy == DuplicateKeyPolicy::KeepLast {
-            let mut seen = 0;
-            for (i, key) in keys.by_ref().enumerate() {
-                if i >= input_len {
-                    return Err(Error::InvalidObject);
-                }
-                seen += 1;
-                if let Some((prev_i, prev_key)) = retained.last_mut() {
-                    match (*prev_key).cmp(key) {
-                        Ordering::Less => (),
-                        Ordering::Equal => {
-                            *prev_i = i;
-                            continue;
-                        }
-                        Ordering::Greater => return Err(Error::InvalidObject),
-                    }
-                }
-                retained.push((i, key));
-            }
-            if seen != input_len {
-                return Err(Error::InvalidObject);
-            }
-        }
-
+        let keys = SortedKeys::new(keys, duplicate_key_policy)?;
+        let source_indices = keys
+            .has_duplicates()
+            .then(|| keys.retained().map(|(i, _)| i).collect());
         let mut prefix = Vec::new();
-        let len = match duplicate_key_policy {
-            DuplicateKeyPolicy::Reject => input_len,
-            DuplicateKeyPolicy::KeepLast => retained.len(),
-        };
-        let mut object = ObjectWriter::begin(&mut prefix, len, 0)?;
-        match duplicate_key_policy {
-            DuplicateKeyPolicy::Reject => {
-                for key in keys {
-                    object.key(key)?;
-                }
+        let mut object = ObjectWriter::begin(&mut prefix, keys.len, 0)?;
+        keys.write_keys(&mut object)?;
+        let value_slots = object.first_value_slot;
+        Ok(Self {
+            prefix,
+            value_slots,
+            len: keys.len,
+            source_indices,
+        })
+    }
+}
+
+/// Object keys checked to be in nondecreasing byte order, with repeated keys
+/// allowed only by [`DuplicateKeyPolicy::KeepLast`].
+///
+/// The keys are iterated once to check them and again to write them, so the
+/// iterator must yield the same keys each time it is cloned.
+struct SortedKeys<I> {
+    keys: I,
+    /// The number of distinct keys, which is the object length.
+    len: usize,
+    input_len: usize,
+}
+
+impl<'key, I: ExactSizeIterator<Item = &'key str> + Clone> SortedKeys<I> {
+    fn new(keys: I, duplicate_key_policy: DuplicateKeyPolicy) -> Result<Self> {
+        let input_len = keys.len();
+        let mut len = 0;
+        let mut seen = 0;
+        let mut prev: Option<&str> = None;
+        for key in keys.clone() {
+            seen += 1;
+            match prev.map(|prev| prev.cmp(key)) {
+                None | Some(Ordering::Less) => len += 1,
+                Some(Ordering::Equal) if duplicate_key_policy == DuplicateKeyPolicy::KeepLast => {}
+                Some(Ordering::Equal) => return Err(Error::ObjectDuplicateKey),
+                Some(Ordering::Greater) => return Err(Error::InvalidObject),
             }
-            DuplicateKeyPolicy::KeepLast => {
-                for &(_, key) in &retained {
-                    object.key(key)?;
-                }
+            prev = Some(key);
+        }
+        if seen != input_len {
+            return Err(Error::InvalidObject);
+        }
+        Ok(Self {
+            keys,
+            len,
+            input_len,
+        })
+    }
+
+    fn has_duplicates(&self) -> bool {
+        self.len != self.input_len
+    }
+
+    /// Each retained key with the input index of its last occurrence.
+    fn retained(&self) -> impl Iterator<Item = (usize, &'key str)> {
+        let mut keys = self.keys.clone().enumerate().peekable();
+        iter::from_fn(move || {
+            let (mut last, key) = keys.next()?;
+            while let Some((i, _)) = keys.next_if(|&(_, next)| next == key) {
+                last = i;
+            }
+            Some((last, key))
+        })
+    }
+
+    /// Writes the retained keys, whose order `new` has already checked.
+    fn write_keys(&self, object: &mut ObjectWriter<'_>) -> Result<()> {
+        if self.has_duplicates() {
+            for (_, key) in self.retained() {
+                object.push_key(key)?;
+            }
+        } else {
+            for key in self.keys.clone() {
+                object.push_key(key)?;
             }
         }
         if object.key_slot != object.first_value_slot {
             return Err(Error::InvalidObject);
         }
-        let value_slots = object.first_value_slot;
-        Ok(Self {
-            prefix,
-            value_slots,
-            len,
-            source_indices: (len != input_len)
-                .then(|| retained.into_iter().map(|(i, _)| i).collect()),
-        })
+        Ok(())
     }
 }
 
@@ -198,13 +231,7 @@ impl ValueWriter<'_> {
     /// Returns an error if this writer already contains a value.
     #[inline]
     pub fn null(&mut self) -> Result<()> {
-        self.write(|out, target, _| {
-            match target {
-                Target::Root => out.extend_from_slice(JSONB_NULL),
-                Target::Member(mut slot) => JEntry::make_null_jentry().write_at(out, &mut slot),
-            }
-            Ok(())
-        })
+        self.scalar(|_| Ok(JEntry::make_null_jentry()))
     }
 
     /// Writes a boolean.
@@ -390,17 +417,12 @@ impl ValueWriter<'_> {
     pub fn array(
         &mut self,
         len: usize,
-        mut write: impl FnMut(usize, &mut ValueWriter<'_>) -> Result<()>,
+        write: impl FnMut(usize, &mut ValueWriter<'_>) -> Result<()>,
     ) -> Result<()> {
         self.container(|out, depth| {
             let header = encode_container_header(ARRAY_CONTAINER_TAG, len)?;
             let slots = reserve_entries(out, header, len)?;
-            for i in 0..len {
-                write_one(out, Target::Member(slots + 4 * i), depth, |child| {
-                    write(i, child)
-                })?;
-            }
-            Ok(())
+            write_members(out, slots, depth, len, 0..len, write)
         })
     }
 
@@ -430,44 +452,35 @@ impl ValueWriter<'_> {
     ///
     /// `write` receives the original index in `keys` of each retained key, in
     /// key order. With [`DuplicateKeyPolicy::KeepLast`], earlier occurrences are
-    /// neither written nor validated: their callbacks are never called. The
-    /// input slice is not changed and no intermediate object is allocated.
+    /// neither written nor validated: their callbacks are never called. `keys`
+    /// is cloned to iterate it more than once and must yield the same keys
+    /// each time; no intermediate object is allocated.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidObject`] for out-of-order keys or
-    /// [`Error::ObjectDuplicateKey`] for repeated keys in
+    /// Returns [`Error::InvalidObject`] for out-of-order keys or an incorrect
+    /// iterator length, or [`Error::ObjectDuplicateKey`] for repeated keys in
     /// [`DuplicateKeyPolicy::Reject`] mode. Propagates callback errors and
     /// rejects writes to a filled writer or objects exceeding the length or
     /// depth limit.
     #[inline]
-    pub fn object_from_sorted_keys(
+    pub fn object_from_sorted_keys<'key>(
         &mut self,
-        keys: &[&str],
+        keys: impl ExactSizeIterator<Item = &'key str> + Clone,
         duplicate_key_policy: DuplicateKeyPolicy,
-        mut write: impl FnMut(usize, &mut ValueWriter<'_>) -> Result<()>,
+        write: impl FnMut(usize, &mut ValueWriter<'_>) -> Result<()>,
     ) -> Result<()> {
         self.container(|out, depth| {
-            let mut len = usize::from(!keys.is_empty());
-            for pair in keys.windows(2) {
-                match pair[0].cmp(pair[1]) {
-                    Ordering::Less => len += 1,
-                    Ordering::Equal if duplicate_key_policy == DuplicateKeyPolicy::KeepLast => (),
-                    Ordering::Equal => return Err(Error::ObjectDuplicateKey),
-                    Ordering::Greater => return Err(Error::InvalidObject),
-                }
+            let keys = SortedKeys::new(keys, duplicate_key_policy)?;
+            let mut object = ObjectWriter::begin(out, keys.len, depth)?;
+            keys.write_keys(&mut object)?;
+            let slots = object.first_value_slot;
+            if keys.has_duplicates() {
+                let indices = keys.retained().map(|(i, _)| i);
+                write_members(out, slots, depth, keys.len, indices, write)
+            } else {
+                write_members(out, slots, depth, keys.len, 0..keys.len, write)
             }
-            let groups = || keys.chunk_by(|left, right| left == right);
-            let mut object = ObjectWriter::begin(out, len, depth)?;
-            for group in groups() {
-                object.key(group[0])?;
-            }
-            let mut end = 0;
-            for group in groups() {
-                end += group.len();
-                object.value(|child| write(end - 1, child))?;
-            }
-            Ok(())
         })
     }
 
@@ -484,21 +497,18 @@ impl ValueWriter<'_> {
     pub fn object_with_template(
         &mut self,
         template: &ObjectTemplate,
-        mut write: impl FnMut(usize, &mut ValueWriter<'_>) -> Result<()>,
+        write: impl FnMut(usize, &mut ValueWriter<'_>) -> Result<()>,
     ) -> Result<()> {
         self.container(|out, depth| {
             let slots = out.len() + template.value_slots;
             out.extend_from_slice(&template.prefix);
-            for i in 0..template.len {
-                let source = template
-                    .source_indices
-                    .as_ref()
-                    .map_or(i, |indices| indices[i]);
-                write_one(out, Target::Member(slots + 4 * i), depth, |child| {
-                    write(source, child)
-                })?;
+            let len = template.len;
+            match &template.source_indices {
+                Some(indices) => {
+                    write_members(out, slots, depth, len, indices.iter().copied(), write)
+                }
+                None => write_members(out, slots, depth, len, 0..len, write),
             }
-            Ok(())
         })
     }
 
@@ -533,7 +543,7 @@ impl ValueWriter<'_> {
             })
         } else {
             self.scalar(|out| {
-                check_raw_scalar(entry)?;
+                entry.item_type()?;
                 out.extend_from_slice(entry.payload);
                 Ok(JEntry {
                     type_code: entry.type_code,
@@ -573,7 +583,7 @@ impl ValueWriter<'_> {
         &mut self,
         encode: impl FnOnce(&mut Vec<u8>, Target, usize) -> Result<()>,
     ) -> Result<()> {
-        let target = self.target.ok_or(Error::InvalidJsonb)?;
+        let target = self.target.ok_or(Error::InvalidWriterUsage)?;
         let mut append = Append::new(self.out);
         encode(append.out, target, self.depth)?;
         append.commit();
@@ -623,16 +633,23 @@ impl ObjectWriter<'_> {
         if self.key_slot == self.first_value_slot {
             return Err(Error::InvalidObject);
         }
-        let key = key.as_bytes();
         if let Some(len) = self.last_key_len {
-            match self.out[self.out.len() - len..].cmp(key) {
+            match self.out[self.out.len() - len..].cmp(key.as_bytes()) {
                 Ordering::Greater => return Err(Error::InvalidObject),
                 Ordering::Equal => return Err(Error::ObjectDuplicateKey),
                 Ordering::Less => (),
             }
         }
+        self.push_key(key)
+    }
+
+    /// Writes the next key without comparing it with the previous key.
+    fn push_key(&mut self, key: &str) -> Result<()> {
+        if self.key_slot == self.first_value_slot {
+            return Err(Error::InvalidObject);
+        }
         let entry = JEntry::make_string_jentry(key.len())?;
-        self.out.extend_from_slice(key);
+        self.out.extend_from_slice(key.as_bytes());
         entry.write_at(self.out, &mut self.key_slot);
         self.last_key_len = Some(key.len());
         Ok(())
@@ -684,24 +701,38 @@ fn check_raw_container(raw: RawJsonb<'_>, depth: usize) -> Result<()> {
         }
         // Like the decoder, allow a legacy container entry that wraps a
         // scalar header. Its JEntry cannot itself be a container.
-        _ => return check_raw_scalar(RawEntry::from_jsonb(raw)?),
+        _ => return RawEntry::from_jsonb(raw)?.item_type().map(drop),
     };
     for entry in values {
         let entry = entry?;
         if entry.is_container() {
             check_raw_container(entry.container(), depth)?;
         } else {
-            check_raw_scalar(entry)?;
+            // Rejects unknown type codes.
+            entry.item_type()?;
         }
     }
     Ok(())
 }
 
-fn check_raw_scalar(entry: RawEntry<'_>) -> Result<()> {
-    match entry.type_code {
-        NULL_TAG | FALSE_TAG | TRUE_TAG | STRING_TAG | NUMBER_TAG | EXTENSION_TAG => Ok(()),
-        _ => Err(Error::InvalidJsonb),
+/// Writes `len` members into the `JEntry` slots starting at `slots`, passing
+/// each callback the next index from `indices`.
+#[inline]
+fn write_members(
+    out: &mut Vec<u8>,
+    slots: usize,
+    depth: usize,
+    len: usize,
+    mut indices: impl Iterator<Item = usize>,
+    mut write: impl FnMut(usize, &mut ValueWriter<'_>) -> Result<()>,
+) -> Result<()> {
+    for n in 0..len {
+        let i = indices.next().ok_or(Error::InvalidObject)?;
+        write_one(out, Target::Member(slots + 4 * n), depth, |child| {
+            write(i, child)
+        })?;
     }
+    Ok(())
 }
 
 #[inline]
@@ -719,7 +750,7 @@ fn write_one(
     };
     write(&mut writer)?;
     if writer.target.is_some() {
-        return Err(Error::InvalidJsonb);
+        return Err(Error::InvalidWriterUsage);
     }
     append.commit();
     Ok(())
