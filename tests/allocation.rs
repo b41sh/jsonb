@@ -126,6 +126,30 @@ fn json_path_comparisons_do_not_copy_literals() {
 }
 
 #[test]
+#[cfg(feature = "databend")]
+fn streaming_writer_needs_no_intermediate_allocations() {
+    let raw = parse_owned_jsonb(br#"[{"id":7},"nested"]"#).unwrap();
+    let template = ObjectTemplate::try_new(["id", "members"].into_iter()).unwrap();
+    let mut out = Vec::with_capacity(128 * 1000);
+    let total = total_allocation(|| {
+        for id in 0..1000 {
+            write_jsonb_to(&mut out, |row| {
+                row.object_with_template(&template, |i, field| {
+                    if i == 0 {
+                        field.number(Number::UInt64(id))
+                    } else {
+                        field.array(1, |_, member| member.raw(raw.as_raw()))
+                    }
+                })
+            })
+            .unwrap();
+        }
+    });
+    assert!(!out.is_empty());
+    assert_eq!(total, 0, "allocated {total} bytes");
+}
+
+#[test]
 fn oversized_binary_values_fail_before_copying() {
     // A binary payload is a type byte and the bytes, so `2^28 - 1` bytes need
     // a 2^28-byte payload, one more than the length field holds. The encoder

@@ -1,0 +1,437 @@
+// Copyright 2023 Datafuse Labs.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use ethnum::i256;
+use jsonb::write_jsonb_to;
+use jsonb::Date;
+use jsonb::Decimal128;
+use jsonb::Decimal256;
+use jsonb::Decimal64;
+use jsonb::Error;
+use jsonb::ExtensionValue;
+use jsonb::Interval;
+use jsonb::Number;
+use jsonb::ObjectTemplate;
+use jsonb::OwnedJsonb;
+use jsonb::RawJsonb;
+use jsonb::Timestamp;
+use jsonb::TimestampNtz;
+use jsonb::TimestampTz;
+use jsonb::Value;
+use jsonb::ValueWriter;
+
+fn assert_matches_value(
+    expected: &Value<'_>,
+    write: impl FnOnce(&mut ValueWriter<'_>) -> Result<(), Error>,
+) {
+    let mut expected_bytes = Vec::new();
+    expected.write_to_vec(&mut expected_bytes).unwrap();
+    let mut out = b"prefix".to_vec();
+    let start = out.len();
+    write_jsonb_to(&mut out, write).unwrap();
+    assert_eq!(&out[..start], b"prefix");
+    assert_eq!(out[start..], expected_bytes, "{expected:?}");
+}
+
+#[test]
+fn scalar_bytes_match_value_encoder() {
+    assert_matches_value(&Value::Null, |w| w.null());
+    for b in [true, false] {
+        assert_matches_value(&Value::Bool(b), |w| w.boolean(b));
+    }
+    for s in ["", "中文🚀", "nul\0newline\n"] {
+        assert_matches_value(&Value::String(s.into()), |w| w.string(s));
+    }
+    let signed = [
+        i64::MIN,
+        i32::MIN as i64 - 1,
+        i32::MIN as i64,
+        i16::MIN as i64 - 1,
+        i16::MIN as i64,
+        i8::MIN as i64 - 1,
+        i8::MIN as i64,
+        -1,
+        0,
+        i8::MAX as i64,
+        i8::MAX as i64 + 1,
+        i16::MAX as i64,
+        i16::MAX as i64 + 1,
+        i32::MAX as i64,
+        i32::MAX as i64 + 1,
+        i64::MAX,
+    ];
+    let unsigned = [
+        0,
+        u8::MAX as u64,
+        u8::MAX as u64 + 1,
+        u16::MAX as u64,
+        u16::MAX as u64 + 1,
+        u32::MAX as u64,
+        u32::MAX as u64 + 1,
+        u64::MAX,
+    ];
+    let floats = [0.0, -0.0, 0.125, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    let decimals = [
+        Number::Decimal64(Decimal64::new(3, -125).unwrap()),
+        Number::Decimal128(Decimal128::new(15, 1 << 72).unwrap()),
+        Number::Decimal256(Decimal256::new(30, i256::ONE << 130).unwrap()),
+    ];
+    for n in signed
+        .into_iter()
+        .map(Number::Int64)
+        .chain(unsigned.into_iter().map(Number::UInt64))
+        .chain(floats.into_iter().map(Number::Float64))
+        .chain(decimals)
+    {
+        assert_matches_value(&Value::Number(n.clone()), |w| w.number(n));
+    }
+
+    let bytes: &[u8] = b"\x00\xff";
+    assert_matches_value(&Value::Binary(bytes), |w| {
+        w.extension(ExtensionValue::Binary(bytes))
+    });
+    let date = Date { value: -10 };
+    assert_matches_value(&Value::Date(date.clone()), |w| {
+        w.extension(ExtensionValue::Date(date))
+    });
+    let ts = Timestamp { value: 12345 };
+    assert_matches_value(&Value::Timestamp(ts.clone()), |w| {
+        w.extension(ExtensionValue::Timestamp(ts))
+    });
+    let tz = TimestampTz {
+        value: -23456,
+        offset: 18034,
+    };
+    assert_matches_value(&Value::TimestampTz(tz.clone()), |w| {
+        w.extension(ExtensionValue::TimestampTz(tz))
+    });
+    let ntz = TimestampNtz { value: -56789 };
+    assert_matches_value(&Value::TimestampNtz(ntz.clone()), |w| {
+        w.extension(ExtensionValue::TimestampNtz(ntz))
+    });
+    let interval = Interval {
+        months: -3,
+        days: 5,
+        micros: -17,
+    };
+    assert_matches_value(&Value::Interval(interval.clone()), |w| {
+        w.extension(ExtensionValue::Interval(interval))
+    });
+}
+
+#[test]
+fn nested_and_templated_bytes_match_value_encoder() {
+    let template = ObjectTemplate::try_new(["", "é"].into_iter()).unwrap();
+    let empty = ObjectTemplate::try_new(std::iter::empty()).unwrap();
+    for (text, number) in [("-128", Number::Int64(-128)), ("300", Number::UInt64(300))] {
+        let text = format!(r#"{{"":[{text},[],{{}}],"é":{{"a":"字","b":true}}}}"#);
+        let expected = jsonb::parse_value(text.as_bytes()).unwrap();
+        assert_matches_value(&expected, |w| {
+            w.object_with_template(&template, |i, field| match i {
+                0 => field.array(3, |i, item| match i {
+                    0 => item.number(number.clone()),
+                    1 => item.array(0, |_, _| unreachable!("empty array")),
+                    2 => item.object_with_template(&empty, |_, _| unreachable!("empty object")),
+                    _ => unreachable!("three elements"),
+                }),
+                1 => field.object(2, |object| {
+                    object.key("a")?;
+                    object.key("b")?;
+                    object.value(|w| w.string("字"))?;
+                    object.value(|w| w.boolean(true))
+                }),
+                _ => unreachable!("two fields"),
+            })
+        });
+    }
+    assert_matches_value(&Value::Object(Default::default()), |w| {
+        w.object(0, |_| Ok(()))
+    });
+}
+
+#[test]
+fn raw_members_match_existing_builders() {
+    let scalar = jsonb::parse_owned_jsonb(br#""abc""#).unwrap();
+    let array = jsonb::parse_owned_jsonb(br#"[1,{"a":["x",true]}]"#).unwrap();
+    let obj = jsonb::parse_owned_jsonb(br#"{"a":1,"b":{}}"#).unwrap();
+    let values = [scalar.as_raw(), array.as_raw(), obj.as_raw()];
+    let mut out = Vec::new();
+    for raw in values {
+        let start = out.len();
+        write_jsonb_to(&mut out, |w| w.raw(raw)).unwrap();
+        assert_eq!(&out[start..], raw.as_ref());
+    }
+    out.clear();
+    write_jsonb_to(&mut out, |w| {
+        w.array(values.len(), |i, child| child.raw(values[i]))
+    })
+    .unwrap();
+    assert_eq!(out, OwnedJsonb::build_array(values).unwrap().as_ref());
+
+    let keys = ["a", "b", "c"];
+    let template = ObjectTemplate::try_new(keys.into_iter()).unwrap();
+    out.clear();
+    write_jsonb_to(&mut out, |w| {
+        w.object_with_template(&template, |i, child| child.raw(values[i]))
+    })
+    .unwrap();
+    assert_eq!(
+        out,
+        OwnedJsonb::build_object(keys.into_iter().zip(values))
+            .unwrap()
+            .as_ref()
+    );
+}
+
+#[test]
+fn rollback_preserves_preceding_rows_and_allows_appending() {
+    let mut out = Vec::new();
+    write_jsonb_to(&mut out, |w| w.string("first row")).unwrap();
+    let prefix = out.clone();
+    let template = ObjectTemplate::try_new(["a", "b"].into_iter()).unwrap();
+    let err = write_jsonb_to(&mut out, |w| {
+        w.object_with_template(&template, |i, w| {
+            if i == 0 {
+                w.string("this field was already written")
+            } else {
+                w.array(2, |i, w| {
+                    w.string("this payload was already written too")?;
+                    if i == 1 {
+                        Err(Error::InvalidCast)
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        })
+    });
+    assert_eq!(err, Err(Error::InvalidCast));
+    assert_eq!(out, prefix);
+
+    let err = write_jsonb_to(&mut out, |w| {
+        w.boolean(true)?;
+        w.null()
+    });
+    assert_eq!(err, Err(Error::InvalidJsonb));
+    assert_eq!(out, prefix);
+    write_jsonb_to(&mut out, |w| w.boolean(false)).unwrap();
+    assert_eq!(&out[..prefix.len()], prefix);
+    assert_eq!(
+        &out[prefix.len()..],
+        jsonb::parse_owned_jsonb(b"false").unwrap().as_ref()
+    );
+}
+
+#[test]
+fn rejected_member_can_be_retried_even_after_writing() {
+    let expected = jsonb::parse_value(br#"{"a":"right","b":null}"#).unwrap();
+    assert_matches_value(&expected, |w| {
+        let bad = w.array(1, |_, _| Ok(()));
+        assert_eq!(bad, Err(Error::InvalidJsonb));
+        w.object(2, |object| {
+            object.key("a")?;
+            object.key("b")?;
+            let bad = object.value(|w| {
+                w.string("wrong")?;
+                Err(Error::InvalidCast)
+            });
+            assert_eq!(bad, Err(Error::InvalidCast));
+            object.value(|w| w.string("right"))?;
+            object.value(|w| w.null())
+        })
+    });
+}
+
+#[test]
+fn incomplete_objects_keys_and_invalid_decimals_roll_back() {
+    let mut out = b"prefix".to_vec();
+    assert!(matches!(
+        ObjectTemplate::try_new(["a", "a"].into_iter()),
+        Err(Error::ObjectDuplicateKey)
+    ));
+    assert!(matches!(
+        ObjectTemplate::try_new(["b", "a"].into_iter()),
+        Err(Error::InvalidObject)
+    ));
+    let err = write_jsonb_to(&mut out, |w| {
+        w.object(2, |o| {
+            o.key("a")?;
+            o.key("a")
+        })
+    });
+    assert_eq!(err, Err(Error::ObjectDuplicateKey));
+    let err = write_jsonb_to(&mut out, |w| {
+        w.object(2, |o| {
+            o.key("b")?;
+            o.key("a")
+        })
+    });
+    assert_eq!(err, Err(Error::InvalidObject));
+    let err = write_jsonb_to(&mut out, |w| {
+        w.object(1, |o| {
+            o.key("a")?;
+            Ok(())
+        })
+    });
+    assert_eq!(err, Err(Error::InvalidObject));
+    let err = write_jsonb_to(&mut out, |w| w.object(1, |o| o.value(|w| w.null())));
+    assert_eq!(err, Err(Error::InvalidObject));
+    let err = write_jsonb_to(&mut out, |w| w.object(0, |o| o.key("extra")));
+    assert_eq!(err, Err(Error::InvalidObject));
+    let err = write_jsonb_to(&mut out, |w| w.object(0, |o| o.value(|w| w.null())));
+    assert_eq!(err, Err(Error::InvalidObject));
+    let n = Number::Decimal64(Decimal64 {
+        scale: 19,
+        value: 1,
+    });
+    assert!(write_jsonb_to(&mut out, |w| w.number(n)).is_err());
+    assert_eq!(out, b"prefix");
+}
+
+#[test]
+fn oversized_count_does_not_call_member_callbacks() {
+    let mut out = b"prefix".to_vec();
+    let limit = 1 << 29;
+    let err = write_jsonb_to(&mut out, |w| {
+        w.array(limit, |_, _| unreachable!("oversized array"))
+    });
+    assert_eq!(err, Err(Error::ValueTooLarge));
+    let err = write_jsonb_to(&mut out, |w| {
+        w.object(limit, |_| unreachable!("oversized object"))
+    });
+    assert_eq!(err, Err(Error::ValueTooLarge));
+    assert_eq!(out, b"prefix");
+}
+
+#[test]
+#[ignore = "uses about 512 MiB for the JEntry length boundary"]
+fn jentry_length_limit_does_not_apply_to_the_root_container() {
+    let limit = 1 << 28;
+    let text = "a".repeat(limit);
+    // One string entry and the array header take eight bytes, so the whole
+    // array is too large for a member JEntry, but legal as a root.
+    let item = &text[..limit - 8];
+    let mut out = Vec::with_capacity(limit + 16);
+    write_jsonb_to(&mut out, |w| w.array(1, |_, child| child.string(item))).unwrap();
+    assert_eq!(out.len(), limit);
+    let mut prefix = b"prefix".to_vec();
+    let err = write_jsonb_to(&mut prefix, |w| {
+        w.array(1, |_, child| child.raw(RawJsonb::new(&out)))
+    });
+    assert_eq!(err, Err(Error::ValueTooLarge));
+    assert_eq!(prefix, b"prefix");
+
+    out.clear();
+    out.extend_from_slice(b"prefix");
+    let err = write_jsonb_to(&mut out, |w| {
+        w.array(1, |_, child| child.array(1, |_, child| child.string(item)))
+    });
+    assert_eq!(err, Err(Error::ValueTooLarge));
+    assert_eq!(out, b"prefix");
+    assert_eq!(
+        write_jsonb_to(&mut out, |w| w.string(&text)),
+        Err(Error::ValueTooLarge)
+    );
+    assert_eq!(
+        write_jsonb_to(&mut out, |w| {
+            w.extension(ExtensionValue::Binary(&text.as_bytes()[..limit - 1]))
+        }),
+        Err(Error::ValueTooLarge)
+    );
+    assert_eq!(out, b"prefix");
+}
+
+#[test]
+fn raw_structure_errors_roll_back_without_reading_the_next_member() {
+    let mut out = b"prefix".to_vec();
+    let invalid: &[&[u32]] = &[
+        &[],
+        &[0x20000000, 0x10000001], // scalar string missing its payload
+        &[0x20000000, 0x70000000], // invalid JEntry type
+        &[0x40000001, 0x00000000, 0x00000000], // an object key is not a string
+        &[
+            0x80000002, 0x50000008, 0x10000001, 0x80000001, 0x10000001, 0x78000000,
+        ],
+        // The first array's missing string must not borrow bytes from the next member.
+        &[0x80000001, 0x30000001, 0x78000000], // boolean with a payload
+    ];
+    for words in invalid {
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_be_bytes()).collect();
+        assert!(
+            write_jsonb_to(&mut out, |w| w.raw(RawJsonb::new(&bytes))).is_err(),
+            "{words:x?}"
+        );
+        assert!(
+            write_jsonb_to(&mut out, |w| w.array(2, |i, child| {
+                if i == 0 {
+                    child.string("first payload")
+                } else {
+                    child.raw(RawJsonb::new(&bytes))
+                }
+            }))
+            .is_err(),
+            "{words:x?}"
+        );
+        assert_eq!(out, b"prefix");
+    }
+}
+
+#[test]
+fn generated_and_raw_containers_share_a_depth_budget() {
+    fn nested(w: &mut ValueWriter<'_>, len: usize) -> Result<(), Error> {
+        match len {
+            1 => w.array(0, |_, _| unreachable!("empty array")),
+            n => w.array(1, |_, child| nested(child, n - 1)),
+        }
+    }
+
+    let mut raw = jsonb::parse_owned_jsonb(b"[]").unwrap();
+    for _ in 1..511 {
+        raw = OwnedJsonb::build_array([raw.as_raw()]).unwrap();
+    }
+    let expected = OwnedJsonb::build_array([raw.as_raw()]).unwrap();
+    let mut out = Vec::new();
+    write_jsonb_to(&mut out, |w| nested(w, 512)).unwrap();
+    assert_eq!(out, expected.as_ref());
+    let err = write_jsonb_to(&mut out, |w| nested(w, 513));
+    assert_eq!(err, Err(Error::RecursionLimitExceeded));
+    assert_eq!(out, expected.as_ref());
+    out.clear();
+    write_jsonb_to(&mut out, |w| w.array(1, |_, child| child.raw(raw.as_raw()))).unwrap();
+    assert_eq!(out, expected.as_ref());
+    let err = write_jsonb_to(&mut out, |w| {
+        w.array(1, |_, child| child.raw(expected.as_raw()))
+    });
+    assert_eq!(err, Err(Error::RecursionLimitExceeded));
+    assert_eq!(out, expected.as_ref());
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn unwind_rolls_back() {
+    use std::panic::catch_unwind;
+    use std::panic::AssertUnwindSafe;
+
+    let mut out = b"prefix".to_vec();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let _ = write_jsonb_to(&mut out, |w| {
+            w.array(2, |i, child| {
+                assert_eq!(i, 0, "simulated callback panic");
+                child.string("already written")
+            })
+        });
+    }));
+    assert!(result.is_err());
+    assert_eq!(out, b"prefix");
+}
